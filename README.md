@@ -1,4 +1,4 @@
-# Twiggy Genie 🍔
+# Twiggy Genie 
 
 **An AI-powered food ordering assistant built with FastAPI, React, MySQL, and the Model Context Protocol (MCP).**
 
@@ -8,7 +8,7 @@ The project is being developed as part of the AccioJob India AI Open Build Chall
 
 ## Project Status
 
-🚧 **Under Development**
+**Under Development**
 
 ### Implemented
 - FastAPI backend setup.
