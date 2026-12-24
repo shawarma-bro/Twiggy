@@ -8,3 +8,6 @@ pwdlib[argon2]
 PyJWT
 email-validator
 mcp[cli]<2
+google-genai
+google-genai==2.33.0
+

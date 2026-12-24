@@ -1,25 +1,19 @@
 from contextlib import asynccontextmanager
-
 from fastapi import FastAPI
-
+from fastapi.middleware.cors import CORSMiddleware
 from app.database import engine, Base
 from app import models
-
 from app.routers.auth import router as auth_router
 from app.routers.eval import router as eval_router
 from app.routers.commerce import router as commerce_router
-
+from app.routers.chat import router as chat_router
 from app.mcp_server import mcp, mcp_http_app
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
     Base.metadata.create_all(bind=engine)
-
     async with mcp.session_manager.run():
         yield
-
 
 app = FastAPI(
     title="Twiggy Genie API",
@@ -28,40 +22,37 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.get("/")
 def home():
-    return {
-        "message": "Welcome to Twiggy Genie!",
-        "status": "Backend is running"
-    }
-
+    return {"message": "Welcome to Twiggy Genie!", "status": "Backend is running"}
 
 @app.get("/health")
 def health_check():
-    return {
-        "status": "healthy"
-    }
-
+    return {"status": "healthy"}
 
 @app.get("/db-health")
 def database_health():
-
     try:
         with engine.connect():
             return {"database": "connected"}
-
-    except Exception as e:
-        return {
-            "database": "disconnected",
-            "error": str(e)
-        }
-
+    except Exception as exc:
+        return {"database": "disconnected", "error": str(exc)}
 
 app.include_router(auth_router)
 app.include_router(eval_router)
 app.include_router(commerce_router)
+app.include_router(chat_router)
 
-
-# Mount MCP after the existing API routes.
+# Keep MCP mount last so normal API routes remain reachable.
 app.mount("/", mcp_http_app)

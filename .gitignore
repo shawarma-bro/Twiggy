@@ -9,3 +9,9 @@ __pycache__/
 .vscode/
 .DS_Store
 Thumbs.db
+# Frontend dependencies and build files
+node_modules/
+dist/
+.vite/
+.env.local
+.env.*.local
