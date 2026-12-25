@@ -31,6 +31,132 @@ MCP_URL = os.getenv(
 MAX_TOOL_ROUNDS = 8
 
 
+# Gemini failover: use only independently authorized credentials.
+# 429 is handled with backoff on the same key; it is not bypassed by
+# switching accounts/projects. Transient 5xx/network errors can fail over.
+GEMINI_API_KEYS = [
+    value.strip()
+    for value in (
+        os.getenv("GEMINI_API_KEY_1"),
+        os.getenv("GEMINI_API_KEY_2"),
+        os.getenv("GEMINI_API_KEY_3"),
+    )
+    if value and value.strip()
+]
+
+
+def _gemini_status_code(exc: Exception):
+    """Extract an HTTP status code across google-genai exception versions."""
+    candidates = [
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ]
+
+    for value in candidates:
+        try:
+            if callable(value):
+                value = value()
+            if value is not None:
+                code = int(value)
+                if 100 <= code <= 599:
+                    return code
+        except (TypeError, ValueError):
+            pass
+
+    match = re.search(r"\b(400|401|403|404|408|429|500|502|503|504)\b", str(exc))
+    return int(match.group(1)) if match else None
+
+
+async def _generate_content_with_failover(*, model, contents, config):
+    """Generate a response with bounded retries and three-key failover."""
+    if not GEMINI_API_KEYS:
+        raise RuntimeError(
+            "No Gemini API keys configured. Set GEMINI_API_KEY_1, "
+            "GEMINI_API_KEY_2 and/or GEMINI_API_KEY_3 in the environment."
+        )
+
+    last_error = None
+
+    for key_number, api_key in enumerate(GEMINI_API_KEYS, start=1):
+        client = genai.Client(api_key=api_key)
+
+        # Quota errors must respect the affected project's retry window.
+        # Do not rotate accounts/projects to work around a 429.
+        try:
+            response = await client.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+            if key_number > 1:
+                print(f"[Gemini] Request recovered using configured key #{key_number}.")
+            return response
+
+        except Exception as exc:
+            last_error = exc
+            status = _gemini_status_code(exc)
+
+            if status == 429:
+                for retry_number, delay in enumerate((2, 4), start=1):
+                    print(
+                        f"[Gemini] HTTP 429 on key #{key_number}; "
+                        f"retry {retry_number}/2 after {delay}s (same key)."
+                    )
+                    await asyncio.sleep(delay)
+                    try:
+                        return await client.aio.models.generate_content(
+                            model=model,
+                            contents=contents,
+                            config=config,
+                        )
+                    except Exception as retry_exc:
+                        last_error = retry_exc
+                        retry_status = _gemini_status_code(retry_exc)
+                        if retry_status != 429:
+                            status = retry_status
+                            break
+                if status == 429:
+                    raise last_error
+
+            # Invalid credentials/permission on one key: try the next
+            # configured credential. Bad requests are not key-specific.
+            if status == 400:
+                raise exc
+
+            # Give transient server/transport failures one short retry on
+            # this key before failing over. This retries only the model call;
+            # no MCP tool has been executed at this point.
+            if status in (408, 500, 502, 503, 504) or status is None:
+                await asyncio.sleep(1)
+                try:
+                    return await client.aio.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=config,
+                    )
+                except Exception as retry_exc:
+                    last_error = retry_exc
+                    status = _gemini_status_code(retry_exc)
+                    if status == 429:
+                        raise retry_exc
+
+            # Fail over for authentication errors, transient server errors,
+            # and transport failures where no HTTP status is available.
+            if status in (401, 403, 408, 500, 502, 503, 504) or status is None:
+                print(
+                    f"[Gemini] Key #{key_number} failed "
+                    f"(HTTP {status or 'transport error'}); checking next key."
+                )
+                continue
+
+            raise exc
+
+    raise RuntimeError(
+        f"Gemini request failed with all {len(GEMINI_API_KEYS)} configured key(s)."
+    ) from last_error
+
+
 SYSTEM_INSTRUCTION = """
 You are Twiggy Genie, a careful food-ordering assistant.
 
@@ -38,7 +164,14 @@ Use ONLY the available MCP tools for restaurant, menu, cart,
 preview, order and tracking facts.
 
 The user's profile is authoritative for diet, allergens,
-city, budget and delivery address.
+city, default budget and delivery address.
+
+When the application supplies an explicit per-dish price ceiling or floor,
+treat it as a hard constraint for menu recommendations and cart additions.
+Do not present dishes outside the requested price range as matching options.
+If no dishes qualify, say so and ask whether the user wants to adjust the range.
+A newer explicit request for dishes above a price replaces an older ceiling;
+a newer ceiling replaces an older floor.
 
 Never recommend or add a dish that violates the user's diet
 or contains any listed allergen.
@@ -102,6 +235,9 @@ def _new_conversation_state() -> dict:
 
     return {
         "history": [],
+        "max_dish_price": None,
+        "min_dish_price": None,
+        "budget_allowed_dish_ids": [],
         "pending_confirmation_id": None,
         "preview": None,
         "last_placed_order_id": None,
@@ -143,6 +279,65 @@ def _affirmative(text: str) -> bool:
     }
 
     return value in affirmative_phrases
+
+def _extract_max_dish_price(message: str):
+    """Extract an explicit per-dish price ceiling without mistaking ETA for price."""
+    text = (message or "").lower()
+
+    if re.search(
+        r"\b(no budget limit|without a budget limit|any price is fine)\b",
+        text
+    ):
+        return None
+
+    patterns = [
+        r"(?:under|below|less than|cheaper than|up to|upto|at most|not more than|max(?:imum)?)\s*(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)?\s*(?:of|at)?\s*(?:₹|rs\.?\s*)(\d+)",
+        r"₹\s*(\d+)\s*(?:or less|maximum|max)?",
+        r"(?:budget|price limit|dish price|item price|per dish)\s*(?:of|is|:|under|below|up to)?\s*₹?\s*(\d+)",
+        r"(?:under|below|less than|cheaper than|up to|upto|at most|not more than)\s+(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)\s+(?:of\s+)?₹?\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)",
+        r"(?:under|below|less than|cheaper than|up to|upto|at most|not more than)\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)"
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def _extract_min_dish_price(message: str):
+    """Extract an explicit lower per-dish price bound, such as 'above ₹250'."""
+    text = (message or "").lower()
+    patterns = [
+        r"(?:above|over|more than|greater than|higher than|priced above|costing more than)\s*(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)?\s*(?:of|at)?\s*(?:₹|rs\.?\s*)(\d+)",
+        r"(?:above|over|more than|greater than|higher than|priced above|costing more than)\s+(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)\s+(?:of\s+)?₹?\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)",
+        r"(?:above|over|more than|greater than|higher than|priced above|costing more than)\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)"
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _dish_price_above_limit(item: dict, limit: int) -> bool:
+    """Fail closed when a menu item's price is missing or malformed."""
+    try:
+        price = float(item.get("price"))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return price > limit
+
+
+def _dish_price_within_limit(item: dict, limit: int) -> bool:
+    """Fail closed when a menu item's price is missing or malformed."""
+    try:
+        price = float(item.get("price"))
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+    return price <= limit
 
 
 def _jsonable(value: Any) -> Any:
@@ -330,8 +525,6 @@ async def _emit_tool_call(
     state: dict
 ) -> dict:
 
-    # Gemini must never directly execute place_order.
-
     if name == "place_order":
 
         blocked = {
@@ -361,12 +554,109 @@ async def _emit_tool_call(
         }
     )
 
+    if (
+        name == "add_to_cart"
+        and (
+            state.get("max_dish_price") is not None
+            or state.get("min_dish_price") is not None
+        )
+    ):
+        requested_dish_id = args.get("dish_id")
+        allowed_ids = state.get("budget_allowed_dish_ids", [])
+
+        if (
+            requested_dish_id is None
+            or str(requested_dish_id) not in allowed_ids
+        ):
+            if state.get("max_dish_price") is not None:
+                price_rule = f"priced at or below ₹{state['max_dish_price']}"
+            else:
+                price_rule = f"priced above ₹{state['min_dish_price']}"
+            blocked = {
+                "success": False,
+                "blocked": True,
+                "message": (
+                    "I can't add this dish because it has not been "
+                    "verified against your current price filter. "
+                    "Please view the menu again and choose an item "
+                    f"{price_rule}."
+                )
+            }
+
+            await emit(
+                "tool_result",
+                {
+                    "tool": name,
+                    "result": blocked
+                }
+            )
+
+            return blocked
+
     result = await session.call_tool(
         name,
         arguments=args
     )
 
     payload = _tool_result_payload(result)
+
+    # Apply explicit per-dish price filters before Gemini sees the menu.
+    if name == "get_menu" and (
+        state.get("max_dish_price") is not None
+        or state.get("min_dish_price") is not None
+    ):
+        items = payload.get("items", [])
+
+        if isinstance(items, list):
+            original_count = len(items)
+            max_price = state.get("max_dish_price")
+            min_price = state.get("min_dish_price")
+
+            filtered_items = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    price = float(item.get("price"))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if max_price is not None and price > int(max_price):
+                    continue
+                if min_price is not None and price <= int(min_price):
+                    continue
+                filtered_items.append(item)
+
+            payload["items"] = filtered_items
+
+            allowed_ids = state.setdefault(
+                "budget_allowed_dish_ids", []
+            )
+            for item in filtered_items:
+                dish_id = item.get("id", item.get("dish_id"))
+                if dish_id is not None and str(dish_id) not in allowed_ids:
+                    allowed_ids.append(str(dish_id))
+
+            payload["excluded_count"] = (
+                int(payload.get("excluded_count") or 0)
+                + original_count
+                - len(filtered_items)
+            )
+            if max_price is not None:
+                payload["max_dish_price"] = int(max_price)
+            if min_price is not None:
+                payload["min_dish_price_exclusive"] = int(min_price)
+
+            if not filtered_items:
+                if max_price is not None:
+                    payload["message"] = (
+                        f"No dishes are available at or below ₹{max_price}. "
+                        "You can increase the per-dish budget if you wish."
+                    )
+                else:
+                    payload["message"] = (
+                        f"No dishes are available above ₹{min_price}. "
+                        "You can lower the minimum price if you wish."
+                    )
 
     await emit(
         "tool_result",
@@ -388,10 +678,7 @@ async def _emit_tool_call(
 
             if confirmation_id:
 
-                state["pending_confirmation_id"] = (
-                    confirmation_id
-                )
-
+                state["pending_confirmation_id"] = confirmation_id
                 state["preview"] = payload
 
                 high_value = bool(
@@ -401,13 +688,8 @@ async def _emit_tool_call(
                     )
                 )
 
-                state["awaiting_high_value_approval"] = (
-                    high_value
-                )
-
-                state["awaiting_final_confirmation"] = (
-                    not high_value
-                )
+                state["awaiting_high_value_approval"] = high_value
+                state["awaiting_final_confirmation"] = not high_value
 
         elif name == "add_to_cart":
 
@@ -565,6 +847,14 @@ def _detect_cart_action(message: str):
 
     text = _normalize_text(message)
 
+    # A negative instruction such as "do not remove my existing item" is
+    # context for the requested action, not a cart mutation command.
+    if re.search(
+        r"\b(?:do not|don t|dont|never)\s+(?:remove|delete|clear|empty)\b",
+        text
+    ):
+        return None
+
     # Clear entire cart.
 
     clear_patterns = [
@@ -585,6 +875,7 @@ def _detect_cart_action(message: str):
     # Change quantity.
 
     quantity_patterns = [
+        r"(?:change|update|set)\s+(?:the\s+)?quantity\s+of\s+(.+?)\s+to\s+(\d+)",
         r"(?:change|update|set|make)\s+(?:the\s+)?(.+?)\s+(?:quantity\s+)?to\s+(\d+)",
         r"(?:change|update|set)\s+quantity\s+of\s+(.+?)\s+to\s+(\d+)",
     ]
@@ -714,10 +1005,35 @@ async def _manage_cart(
                 "message": "Your cart is empty."
             }
 
-        matches = _match_cart_item(
-            cart["items"],
-            action_data["item_name"]
+        requested_item_name = _normalize_text(
+            action_data.get("item_name", "")
         )
+        referential_names = {
+            "it", "this", "that", "this item", "that item",
+            "the item", "item", "the one", "my item", "the last item",
+            "last item", "existing item"
+        }
+
+        if requested_item_name in referential_names:
+            if len(cart["items"]) == 1:
+                matches = [cart["items"][0]]
+            else:
+                options = "\n".join(
+                    f"- {item['dish_name']} (Quantity: {item['quantity']})"
+                    for item in cart["items"]
+                )
+                return {
+                    "success": False,
+                    "message": (
+                        "I found more than one item in your cart. "
+                        "Please specify which item you want to change.\n" + options
+                    )
+                }
+        else:
+            matches = _match_cart_item(
+                cart["items"],
+                action_data["item_name"]
+            )
 
         if not matches:
 
@@ -880,6 +1196,32 @@ async def run_genie_turn(
             key,
             _new_conversation_state()
         )
+
+        # A newer explicit price request replaces the previous price filter.
+        # Clearing or reversing a filter never mutates the existing cart.
+        requested_min_price = _extract_min_dish_price(message)
+        requested_max_price = (
+            None if requested_min_price is not None
+            else _extract_max_dish_price(message)
+        )
+        clear_price_filter = bool(re.search(
+            r"\b(no budget limit|without a budget limit|any price is fine|remove (?:the )?(?:previous )?price restriction|remove (?:the )?price limit|ignore (?:the )?(?:previous )?price limit|regardless of price|show all (?:dishes|options))\b",
+            message or "",
+            re.IGNORECASE
+        ))
+
+        if requested_min_price is not None:
+            state["min_dish_price"] = requested_min_price
+            state["max_dish_price"] = None
+            state["budget_allowed_dish_ids"] = []
+        elif requested_max_price is not None:
+            state["max_dish_price"] = requested_max_price
+            state["min_dish_price"] = None
+            state["budget_allowed_dish_ids"] = []
+        elif clear_price_filter:
+            state["max_dish_price"] = None
+            state["min_dish_price"] = None
+            state["budget_allowed_dish_ids"] = []
 
         explicit_confirmation = _affirmative(message)
 
@@ -1161,10 +1503,6 @@ async def run_genie_turn(
 
         try:
 
-            client = genai.Client(
-                api_key=os.getenv("GEMINI_API_KEY")
-            )
-
             async with streamablehttp_client(
                 MCP_URL,
                 headers={
@@ -1219,10 +1557,26 @@ async def run_genie_turn(
                             )
                         )
 
+                    active_budget = state.get("max_dish_price")
+                    active_min_price = state.get("min_dish_price")
+                    if active_budget is not None:
+                        budget_instruction = (
+                            f"Explicit per-dish price ceiling: ₹{active_budget}. "
+                            "Recommend only dishes at or below this amount. "
+                        )
+                    elif active_min_price is not None:
+                        budget_instruction = (
+                            f"Explicit per-dish price floor: strictly above ₹{active_min_price}. "
+                            "Recommend only dishes costing more than this amount. "
+                        )
+                    else:
+                        budget_instruction = "No explicit per-dish price filter is active. "
+
                     prompt = (
                         "USER PROFILE (trusted): "
-                        f"{json.dumps(profile, ensure_ascii=False)}\n"
-                        f"Conversation ID: {conversation_id}\n"
+                        f"{json.dumps(profile, ensure_ascii=False)}\\n"
+                        f"APPLICATION CONSTRAINT (trusted): {budget_instruction}\\n"
+                        f"Conversation ID: {conversation_id}\\n"
                         f"Current user message: {message}"
                     )
 
@@ -1243,19 +1597,21 @@ async def run_genie_turn(
 
                         try:
 
-                            response = (
-                                await client.aio.models.generate_content(
-                                    model=MODEL,
-                                    contents=contents,
-                                    config=types.GenerateContentConfig(
-                                        system_instruction=SYSTEM_INSTRUCTION,
-                                        tools=tool_config,
-                                        temperature=0.2
-                                    )
+                            response = await _generate_content_with_failover(
+                                model=MODEL,
+                                contents=contents,
+                                config=types.GenerateContentConfig(
+                                    system_instruction=SYSTEM_INSTRUCTION,
+                                    tools=tool_config,
+                                    temperature=0.2
                                 )
                             )
 
-                        except Exception:
+                        except Exception as gemini_error:
+                            print(
+                                "[Gemini] Generation failed after retry/failover: "
+                                f"{type(gemini_error).__name__}"
+                            )
 
                             final_text = (
                                 "The AI service is temporarily unavailable. "
