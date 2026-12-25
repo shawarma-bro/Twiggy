@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, ForeignKey, DateTime
+from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, Boolean
 from sqlalchemy.sql import func
 
 from app.database import Base
@@ -21,6 +21,8 @@ class Confirmation(Base):
     cart_id = Column(Integer, ForeignKey("carts.id"), nullable=False)
 
     status = Column(String(20), default="pending")
+
+    high_value_approved = Column(Boolean, default=False, nullable=False)
 
     expires_at = Column(DateTime, nullable=False)
 
