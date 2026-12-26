@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Twiggy Genie is an AI-powered conversational food ordering system.
+Twiggy Genie is an AI-powered conversational food ordering system developed for the AccioJob India AI Open Build Challenge 2026.
 
 It consists of three main components:
 
@@ -11,6 +11,8 @@ It consists of three main components:
 3. Authenticated MCP server.
 
 Google Gemini powers the conversational agent, which uses MCP tools to interact with the commerce backend.
+
+The application supports restaurant discovery, dietary filtering, cart management, order previews and confirmed order placement.
 
 ## 2. High-Level Architecture
 
@@ -35,7 +37,7 @@ flowchart TD
 
     C --> S
 
-    S --> DB[(MySQL Database)]
+    S --> DB[(TiDB Cloud - MySQL Compatible)]
 
     MS --> AUTHZ[Bearer Token Validation]
     AUTHZ --> DB
@@ -66,7 +68,7 @@ Technologies:
 - Python
 - FastAPI
 - SQLAlchemy
-- MySQL
+- MySQL-compatible database
 
 Responsibilities:
 - Authentication and authorization.
@@ -137,7 +139,7 @@ Each cart, order and confirmation belongs to a specific user.
 
 The MCP server validates the bearer token and establishes the authenticated user context before executing protected tools.
 
-This prevents users from accessing another user's cart or order information.
+Production testing with separate accounts verified that one user cannot view another user's order history.
 
 ## 6. Order Confirmation Workflow
 
@@ -149,7 +151,7 @@ sequenceDiagram
     participant G as Genie Agent
     participant M as MCP Server
     participant C as Commerce Service
-    participant D as MySQL
+    participant D as TiDB Cloud
 
     U->>G: Request food
     G->>M: search_restaurants
@@ -198,7 +200,9 @@ The confirmation:
 - Can only be used once.
 - Is invalidated when relevant cart modifications occur.
 
-Orders above ₹2,000 require an additional approval step.
+Orders above ₹2,000 require an additional approval step before final placement.
+
+The high-value approval does not itself place the order. A separate final confirmation is required.
 
 ## 7. Dietary and Allergen Guardrails
 
@@ -216,9 +220,11 @@ Important design principle:
 
 **The AI agent does not serve as the only safety boundary. Backend services independently validate important restrictions.**
 
-Restaurant descriptions and other user-independent external text are treated as untrusted data. Instructions embedded in such content must not override system or user instructions.
+Restaurant descriptions and other external text are treated as untrusted data. Instructions embedded in such content must not override system or user instructions.
 
 ## 8. Database Design
+
+The production database uses TiDB Cloud Starter, which is MySQL compatible.
 
 Primary entities include:
 
@@ -298,7 +304,7 @@ The MCP server uses Streamable HTTP and bearer authentication. User identity is 
 
 ## 11. Deployment Architecture
 
-Planned deployment:
+Twiggy Genie is deployed using Vercel, Render and TiDB Cloud.
 
 ```mermaid
 flowchart TD
@@ -308,30 +314,71 @@ flowchart TD
 
     V --> R[Render FastAPI Backend]
 
-    R --> DB[(Hosted MySQL)]
+    R --> DB[(TiDB Cloud Starter)]
 
     R --> G[Google Gemini API]
 
     R --> MCP[MCP Endpoint]
 
     MCP --> S[Commerce Services]
+
     S --> DB
 ```
 
-Deployment configuration must provide:
-- Frontend URL.
-- Backend URL.
-- MySQL connection variables.
+### Production Components
+
+| Component | Platform |
+|---|---|
+| Frontend | Vercel |
+| Backend API | Render |
+| MCP Server | Render |
+| Database | TiDB Cloud Starter |
+| AI Model | Google Gemini |
+
+### Production URLs
+
+- Frontend: https://twiggy-gray-tau.vercel.app/
+- Backend: https://twiggy-slun.onrender.com
+- API Documentation: https://twiggy-slun.onrender.com/docs
+- MCP Endpoint: https://twiggy-slun.onrender.com/mcp
+- Database Health: https://twiggy-slun.onrender.com/db-health
+
+### Deployment Configuration
+
+The deployment requires:
+
+- Frontend API base URL.
+- Backend database connection variables.
 - Gemini API credentials.
 - JWT secret.
-- CORS configuration.
-- MCP public endpoint configuration.
+- CORS allowed origins.
+- MCP server URL and allowed hosts.
+- Database CA certificate for secure connectivity.
 
-Secrets must be stored in deployment environment variables and never committed to Git.
+Secrets are configured through deployment environment variables and secret files. They are not committed to Git.
 
----
+The Render free instance may spin down after inactivity, resulting in longer response times during initial requests.
 
-## 12. Future Improvements
+## 12. Production Verification
+
+The deployed application was manually tested for:
+
+- User registration and login.
+- Profile updates.
+- Restaurant and menu retrieval.
+- Dietary filtering.
+- Cart operations.
+- Order preview and confirmation.
+- High-value order approval.
+- Successful order placement.
+- Order history retrieval.
+- User-specific order isolation.
+- Gemini-powered conversations.
+- MCP tool execution.
+
+Two separate accounts were used to verify that order history remains isolated between users.
+
+## 13. Future Improvements
 
 - More robust multi-restaurant menu orchestration.
 - Improved natural-language cart modifications.
@@ -339,3 +386,4 @@ Secrets must be stored in deployment environment variables and never committed t
 - Live delivery integrations.
 - Production logging and monitoring.
 - Improved AI-provider failover and reliability.
+```
