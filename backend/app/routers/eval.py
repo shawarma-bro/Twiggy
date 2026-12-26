@@ -1,7 +1,8 @@
+import os
 import secrets
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -21,6 +22,10 @@ def create_eval_token(
     profile: EvalTokenRequest,
     db: Session = Depends(get_db)
 ):
+    # Issues tokens without a password, so it is off unless enabled.
+    if os.getenv("ENABLE_EVAL_API") != "true":
+        raise HTTPException(404, "Not found")
+
     unique_id = uuid.uuid4().hex
 
     new_user = User(

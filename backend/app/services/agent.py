@@ -11,7 +11,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from app.database import SessionLocal
-from app.models import User
+from app.models import User, Dish
+from app.services.price import parse_price_filter, price_ok, describe
 from app.services.commerce import (
     approve_high_value_order,
     view_cart as get_cart,
@@ -32,8 +33,7 @@ MAX_TOOL_ROUNDS = 8
 
 
 # Gemini failover: use only independently authorized credentials.
-# 429 is handled with backoff on the same key; it is not bypassed by
-# switching accounts/projects. Transient 5xx/network errors can fail over.
+# 429 switches to the next key at once. Transient errors get one retry.
 GEMINI_API_KEYS = [
     value.strip()
     for value in (
@@ -68,8 +68,9 @@ def _gemini_status_code(exc: Exception):
     return int(match.group(1)) if match else None
 
 
-async def _generate_content_with_failover(*, model, contents, config):
+async def _generate_content_with_failover(*, model, contents, config, on_text=None):
     """Generate a response with bounded retries and three-key failover."""
+
     if not GEMINI_API_KEYS:
         raise RuntimeError(
             "No Gemini API keys configured. Set GEMINI_API_KEY_1, "
@@ -77,80 +78,101 @@ async def _generate_content_with_failover(*, model, contents, config):
         )
 
     last_error = None
+    sent = False  # True once any text has reached the user
+
+    async def attempt(client):
+        nonlocal sent
+        parts, usage = [], None
+        stream = await client.aio.models.generate_content_stream(
+            model=model, contents=contents, config=config
+        )
+        async for chunk in stream:
+            usage = chunk.usage_metadata or usage
+            content = chunk.candidates[0].content if chunk.candidates else None
+            for part in (content.parts if content else None) or []:
+                parts.append(part)  # kept whole, including thought signatures
+                if part.text and not part.thought and on_text:
+                    sent = True
+                    await on_text(part.text)
+        content = types.Content(role="model", parts=parts) if parts else None
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=content)], usage_metadata=usage
+        )
 
     for key_number, api_key in enumerate(GEMINI_API_KEYS, start=1):
         client = genai.Client(api_key=api_key)
 
-        # Quota errors must respect the affected project's retry window.
-        # Do not rotate accounts/projects to work around a 429.
         try:
-            response = await client.aio.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            )
+            response = await attempt(client)
+
             if key_number > 1:
-                print(f"[Gemini] Request recovered using configured key #{key_number}.")
+                print(
+                    f"[Gemini] Request recovered using configured key #{key_number}."
+                )
+
             return response
 
         except Exception as exc:
+            if sent:
+                raise
             last_error = exc
             status = _gemini_status_code(exc)
 
+            # 429: Immediately switch to the next configured key.
             if status == 429:
-                for retry_number, delay in enumerate((2, 4), start=1):
-                    print(
-                        f"[Gemini] HTTP 429 on key #{key_number}; "
-                        f"retry {retry_number}/2 after {delay}s (same key)."
-                    )
-                    await asyncio.sleep(delay)
-                    try:
-                        return await client.aio.models.generate_content(
-                            model=model,
-                            contents=contents,
-                            config=config,
-                        )
-                    except Exception as retry_exc:
-                        last_error = retry_exc
-                        retry_status = _gemini_status_code(retry_exc)
-                        if retry_status != 429:
-                            status = retry_status
-                            break
-                if status == 429:
-                    raise last_error
-
-            # Invalid credentials/permission on one key: try the next
-            # configured credential. Bad requests are not key-specific.
-            if status == 400:
-                raise exc
-
-            # Give transient server/transport failures one short retry on
-            # this key before failing over. This retries only the model call;
-            # no MCP tool has been executed at this point.
-            if status in (408, 500, 502, 503, 504) or status is None:
-                await asyncio.sleep(1)
-                try:
-                    return await client.aio.models.generate_content(
-                        model=model,
-                        contents=contents,
-                        config=config,
-                    )
-                except Exception as retry_exc:
-                    last_error = retry_exc
-                    status = _gemini_status_code(retry_exc)
-                    if status == 429:
-                        raise retry_exc
-
-            # Fail over for authentication errors, transient server errors,
-            # and transport failures where no HTTP status is available.
-            if status in (401, 403, 408, 500, 502, 503, 504) or status is None:
                 print(
-                    f"[Gemini] Key #{key_number} failed "
-                    f"(HTTP {status or 'transport error'}); checking next key."
+                    f"[Gemini] HTTP 429 on key #{key_number}; "
+                    "switching to next key immediately."
                 )
                 continue
 
-            raise exc
+            # Bad request: changing keys will not fix it.
+            if status == 400:
+                raise exc
+
+            # Retry transient server/transport failures once.
+            if status in (408, 500, 502, 503, 504) or status is None:
+                print(
+                    f"[Gemini] Key #{key_number} failed "
+                    f"(HTTP {status or 'transport error'}); "
+                    "retrying once after 1 second."
+                )
+
+                await asyncio.sleep(1)
+
+                try:
+                    response = await attempt(client)
+
+                    return response
+
+                except Exception as retry_exc:
+                    if sent:
+                        raise
+                    last_error = retry_exc
+                    status = _gemini_status_code(retry_exc)
+
+                    # Retry returned 429: switch immediately.
+                    if status == 429:
+                        print(
+                            f"[Gemini] HTTP 429 on retry for key #{key_number}; "
+                            "switching to next key."
+                        )
+                        continue
+
+                    if status == 400:
+                        raise retry_exc
+
+            # Authentication, quota and transient failures:
+            # try the next configured key.
+            if status in (401, 403, 408, 429, 500, 502, 503, 504) or status is None:
+                print(
+                    f"[Gemini] Key #{key_number} failed "
+                    f"(HTTP {status or 'transport error'}); "
+                    "checking next key."
+                )
+                continue
+
+            raise last_error
 
     raise RuntimeError(
         f"Gemini request failed with all {len(GEMINI_API_KEYS)} configured key(s)."
@@ -194,6 +216,11 @@ When the user asks to order:
 6. Show the restaurant, items, quantities, total and ETA.
 7. STOP and ask for explicit confirmation.
 
+Never substitute a different dish for the one the user named. If it is
+unavailable or belongs to another restaurant than the cart, say so and ask.
+To change the cart, call view_cart, then update_cart_item, remove_cart_item
+or clear_cart with the cart item id.
+
 Never claim an order was placed unless the place_order
 tool returns a verified successful order.
 
@@ -235,9 +262,7 @@ def _new_conversation_state() -> dict:
 
     return {
         "history": [],
-        "max_dish_price": None,
-        "min_dish_price": None,
-        "budget_allowed_dish_ids": [],
+        "price_filter": {},
         "pending_confirmation_id": None,
         "preview": None,
         "last_placed_order_id": None,
@@ -280,64 +305,68 @@ def _affirmative(text: str) -> bool:
 
     return value in affirmative_phrases
 
-def _extract_max_dish_price(message: str):
-    """Extract an explicit per-dish price ceiling without mistaking ETA for price."""
-    text = (message or "").lower()
+_GENERIC_WORDS = set(
+    "dish dishes item items thing things something anything food meal meals "
+    "plate plates portion portions of more veg nonveg jain spicy people person "
+    "minutes mins rupees rs the a an".split()
+)
 
-    if re.search(
-        r"\b(no budget limit|without a budget limit|any price is fine)\b",
-        text
-    ):
+
+def _words(text: str) -> set:
+    return {w.rstrip("s") for w in _normalize_text(text).split()}
+
+
+def _requested_dishes(message: str) -> list:
+    """Dish names the user typed after a quantity, e.g. '9 Chettinad Chicken'."""
+    found = []
+    pattern = (r"\b(?:add|order|get|want)\s+(?:me\s+)?\d+\s+(.+?)"
+               r"(?=\s+(?:from|to|in|into|under|below|above)\b|[,.!?]|\s+and\s+|$)")
+    for name in re.findall(pattern, (message or "").lower()):
+        words = _words(name)
+        if words and not words & {w.rstrip("s") for w in _GENERIC_WORDS}:
+            found.append(name)
+    return found
+
+
+def _wrong_dish(state: dict, dish_id) -> str | None:
+    """Explain why dish_id does not match the dish the user named, else None."""
+    requested = state.get("requested_dishes") or []
+    if not requested:
         return None
-
-    patterns = [
-        r"(?:under|below|less than|cheaper than|up to|upto|at most|not more than|max(?:imum)?)\s*(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)?\s*(?:of|at)?\s*(?:₹|rs\.?\s*)(\d+)",
-        r"₹\s*(\d+)\s*(?:or less|maximum|max)?",
-        r"(?:budget|price limit|dish price|item price|per dish)\s*(?:of|is|:|under|below|up to)?\s*₹?\s*(\d+)",
-        r"(?:under|below|less than|cheaper than|up to|upto|at most|not more than)\s+(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)\s+(?:of\s+)?₹?\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)",
-        r"(?:under|below|less than|cheaper than|up to|upto|at most|not more than)\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)"
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            return int(match.group(1))
-
-    return None
+    names = state.get("dish_names", {})
+    chosen = names.get(str(dish_id))
+    if chosen is None:
+        return "Call get_menu first so the dish ID can be verified."
+    for wanted in requested:
+        exact = [n for n in names.values() if _words(n) == _words(wanted)]
+        if exact:
+            if _words(chosen) == _words(wanted):
+                return None
+        elif _words(wanted) <= _words(chosen):
+            return None
+    return (f"Not added: '{chosen}' is not '{', '.join(requested)}'. "
+            "Do not substitute. Use the exact dish or ask the user.")
 
 
-def _extract_min_dish_price(message: str):
-    """Extract an explicit lower per-dish price bound, such as 'above ₹250'."""
-    text = (message or "").lower()
-    patterns = [
-        r"(?:above|over|more than|greater than|higher than|priced above|costing more than)\s*(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)?\s*(?:of|at)?\s*(?:₹|rs\.?\s*)(\d+)",
-        r"(?:above|over|more than|greater than|higher than|priced above|costing more than)\s+(?:(?:the|a)\s+)?(?:(?:dish|item|per-dish|per item)\s+)?(?:price|cost)\s+(?:of\s+)?₹?\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)",
-        r"(?:above|over|more than|greater than|higher than|priced above|costing more than)\s*(\d+)\b(?!\s*(?:minutes?|mins?|hours?|hrs?|km|kilometres?|kilometers?)\b)"
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            return int(match.group(1))
-    return None
-
-
-def _dish_price_above_limit(item: dict, limit: int) -> bool:
-    """Fail closed when a menu item's price is missing or malformed."""
+def _dish_price(dish_id):
+    db = SessionLocal()
     try:
-        price = float(item.get("price"))
-    except (TypeError, ValueError, AttributeError):
-        return False
-    return price > limit
+        dish = db.get(Dish, str(dish_id))
+        return dish.price if dish else None
+    finally:
+        db.close()
 
 
-def _dish_price_within_limit(item: dict, limit: int) -> bool:
-    """Fail closed when a menu item's price is missing or malformed."""
-    try:
-        price = float(item.get("price"))
-    except (TypeError, ValueError, AttributeError):
-        return False
-
-    return price <= limit
+_VAGUE = re.compile(
+    r"^(?:(?:please|can you|could you|i want to|i d like to)\s+)*"
+    r"(?:(?:order|get|add|buy)(?: me)?(?: something| anything| some food| food)"
+    r"(?: (?:good|nice|tasty))?(?: to eat)?(?: for me)?|surprise me|i m hungry|i am hungry)"
+    r"(?: please)?$"
+)
+CLARIFY = (
+    "Happy to help. What are you in the mood for (a cuisine or a dish), "
+    "what is your budget per dish, and for how many people?"
+)
 
 
 def _jsonable(value: Any) -> Any:
@@ -554,43 +583,25 @@ async def _emit_tool_call(
         }
     )
 
-    if (
-        name == "add_to_cart"
-        and (
-            state.get("max_dish_price") is not None
-            or state.get("min_dish_price") is not None
-        )
-    ):
-        requested_dish_id = args.get("dish_id")
-        allowed_ids = state.get("budget_allowed_dish_ids", [])
+    bounds = state.get("price_filter") or {}
 
-        if (
-            requested_dish_id is None
-            or str(requested_dish_id) not in allowed_ids
-        ):
-            if state.get("max_dish_price") is not None:
-                price_rule = f"priced at or below ₹{state['max_dish_price']}"
-            else:
-                price_rule = f"priced above ₹{state['min_dish_price']}"
-            blocked = {
-                "success": False,
-                "blocked": True,
-                "message": (
-                    "I can't add this dish because it has not been "
-                    "verified against your current price filter. "
-                    "Please view the menu again and choose an item "
-                    f"{price_rule}."
-                )
-            }
-
-            await emit(
-                "tool_result",
-                {
-                    "tool": name,
-                    "result": blocked
-                }
+    if name == "add_to_cart" and bounds and not price_ok(_dish_price(args.get("dish_id")), bounds):
+        blocked = {
+            "success": False,
+            "blocked": True,
+            "message": (
+                f"Not added: the price must be {describe(bounds)}. "
+                "Do not substitute; ask the user to choose or change the filter."
             )
+        }
+        await emit("tool_result", {"tool": name, "result": blocked})
+        return blocked
 
+    if name == "add_to_cart":
+        problem = _wrong_dish(state, args.get("dish_id"))
+        if problem:
+            blocked = {"success": False, "blocked": True, "message": problem}
+            await emit("tool_result", {"tool": name, "result": blocked})
             return blocked
 
     result = await session.call_tool(
@@ -600,63 +611,18 @@ async def _emit_tool_call(
 
     payload = _tool_result_payload(result)
 
-    # Apply explicit per-dish price filters before Gemini sees the menu.
-    if name == "get_menu" and (
-        state.get("max_dish_price") is not None
-        or state.get("min_dish_price") is not None
-    ):
-        items = payload.get("items", [])
+    if name == "get_menu":
+        for dish in payload.get("items") or []:
+            state.setdefault("dish_names", {})[str(dish.get("id"))] = dish.get("name", "")
 
-        if isinstance(items, list):
-            original_count = len(items)
-            max_price = state.get("max_dish_price")
-            min_price = state.get("min_dish_price")
-
-            filtered_items = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    price = float(item.get("price"))
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                if max_price is not None and price > int(max_price):
-                    continue
-                if min_price is not None and price <= int(min_price):
-                    continue
-                filtered_items.append(item)
-
-            payload["items"] = filtered_items
-
-            allowed_ids = state.setdefault(
-                "budget_allowed_dish_ids", []
-            )
-            for item in filtered_items:
-                dish_id = item.get("id", item.get("dish_id"))
-                if dish_id is not None and str(dish_id) not in allowed_ids:
-                    allowed_ids.append(str(dish_id))
-
-            payload["excluded_count"] = (
-                int(payload.get("excluded_count") or 0)
-                + original_count
-                - len(filtered_items)
-            )
-            if max_price is not None:
-                payload["max_dish_price"] = int(max_price)
-            if min_price is not None:
-                payload["min_dish_price_exclusive"] = int(min_price)
-
-            if not filtered_items:
-                if max_price is not None:
-                    payload["message"] = (
-                        f"No dishes are available at or below ₹{max_price}. "
-                        "You can increase the per-dish budget if you wish."
-                    )
-                else:
-                    payload["message"] = (
-                        f"No dishes are available above ₹{min_price}. "
-                        "You can lower the minimum price if you wish."
-                    )
+    # Filter the menu before Gemini sees it.
+    if name == "get_menu" and bounds and isinstance(payload.get("items"), list):
+        items = payload["items"]
+        payload["items"] = [i for i in items if price_ok(i.get("price"), bounds)]
+        payload["excluded_count"] = int(payload.get("excluded_count") or 0) + len(items) - len(payload["items"])
+        payload["price_filter"] = describe(bounds)
+        if not payload["items"]:
+            payload["message"] = f"No dishes are {describe(bounds)}. Ask whether to change the filter."
 
     await emit(
         "tool_result",
@@ -691,9 +657,14 @@ async def _emit_tool_call(
                 state["awaiting_high_value_approval"] = high_value
                 state["awaiting_final_confirmation"] = not high_value
 
-        elif name == "add_to_cart":
+        elif name in {
+            "add_to_cart", "update_cart_item",
+            "remove_cart_item", "clear_cart"
+        }:
 
             _clear_pending_confirmation(state)
+            # Show what is actually in the database after the change.
+            await _refresh_cart(session, emit)
 
     return payload
 
@@ -1197,33 +1168,19 @@ async def run_genie_turn(
             _new_conversation_state()
         )
 
-        # A newer explicit price request replaces the previous price filter.
-        # Clearing or reversing a filter never mutates the existing cart.
-        requested_min_price = _extract_min_dish_price(message)
-        requested_max_price = (
-            None if requested_min_price is not None
-            else _extract_max_dish_price(message)
+        # A new price request replaces the old filter; {} clears it.
+        new_filter = parse_price_filter(message)
+        if new_filter is not None:
+            state["price_filter"] = new_filter
+
+        state["requested_dishes"] = _requested_dishes(message)
+
+        explicit_confirmation = _affirmative(message) or (
+            bool(state.get("awaiting_high_value_approval"))
+            and _normalize_text(message) in {
+                "approve", "i approve", "yes approve", "yes i approve"
+            }
         )
-        clear_price_filter = bool(re.search(
-            r"\b(no budget limit|without a budget limit|any price is fine|remove (?:the )?(?:previous )?price restriction|remove (?:the )?price limit|ignore (?:the )?(?:previous )?price limit|regardless of price|show all (?:dishes|options))\b",
-            message or "",
-            re.IGNORECASE
-        ))
-
-        if requested_min_price is not None:
-            state["min_dish_price"] = requested_min_price
-            state["max_dish_price"] = None
-            state["budget_allowed_dish_ids"] = []
-        elif requested_max_price is not None:
-            state["max_dish_price"] = requested_max_price
-            state["min_dish_price"] = None
-            state["budget_allowed_dish_ids"] = []
-        elif clear_price_filter:
-            state["max_dish_price"] = None
-            state["min_dish_price"] = None
-            state["budget_allowed_dish_ids"] = []
-
-        explicit_confirmation = _affirmative(message)
 
         pending_confirmation_id = (
             state.get("pending_confirmation_id")
@@ -1366,14 +1323,20 @@ async def run_genie_turn(
 
                         else:
 
-                            response_text = (
-                                "I couldn't verify that your order "
-                                "was placed. The confirmation may have "
-                                "expired or already been used. "
-                                "Please check your order history."
+                            reason = str(
+                                payload.get("result") or payload.get("error")
+                                or payload.get("message") or "No order ID returned."
                             )
+                            reason = reason.removeprefix("Error executing tool place_order: ")
+                            response_text = (
+                                "Your order was not confirmed as placed. "
+                                f"Reason: {reason[:300]}"
+                            )
+                            print(f"[place_order] failed: {reason[:300]}")
 
-                            _clear_pending_confirmation(state)
+                            # Keep the preview for fixable problems (e.g. no address).
+                            if "confirmation" in reason.lower():
+                                _clear_pending_confirmation(state)
 
             except Exception:
 
@@ -1393,6 +1356,12 @@ async def run_genie_turn(
                 emit
             )
 
+            return
+
+        # Vague requests: ask first, never pick a dish at random.
+        if _VAGUE.match(_normalize_text(message)):
+            _clear_pending_confirmation(state)
+            await _finish_turn(state, conversation_id, message, CLARIFY, emit)
             return
 
         # CASE 4: Direct cart management requests.
@@ -1557,20 +1526,11 @@ async def run_genie_turn(
                             )
                         )
 
-                    active_budget = state.get("max_dish_price")
-                    active_min_price = state.get("min_dish_price")
-                    if active_budget is not None:
-                        budget_instruction = (
-                            f"Explicit per-dish price ceiling: ₹{active_budget}. "
-                            "Recommend only dishes at or below this amount. "
-                        )
-                    elif active_min_price is not None:
-                        budget_instruction = (
-                            f"Explicit per-dish price floor: strictly above ₹{active_min_price}. "
-                            "Recommend only dishes costing more than this amount. "
-                        )
-                    else:
-                        budget_instruction = "No explicit per-dish price filter is active. "
+                    bounds = state.get("price_filter") or {}
+                    budget_instruction = (
+                        f"Every dish must be {describe(bounds)}. Never substitute one outside this. "
+                        if bounds else "No explicit per-dish price filter is active. "
+                    )
 
                     prompt = (
                         "USER PROFILE (trusted): "
@@ -1595,9 +1555,20 @@ async def run_genie_turn(
 
                     for _ in range(MAX_TOOL_ROUNDS):
 
+                        streamed = False
+
+                        async def on_text(text):
+                            nonlocal streamed
+                            # High-value prompts are replaced by the app below.
+                            preview = state.get("preview") or {}
+                            if not preview.get("requires_high_value_approval"):
+                                streamed = True
+                                await emit("delta", {"text": text})
+
                         try:
 
                             response = await _generate_content_with_failover(
+                                on_text=on_text,
                                 model=MODEL,
                                 contents=contents,
                                 config=types.GenerateContentConfig(
@@ -1619,6 +1590,14 @@ async def run_genie_turn(
                             )
 
                             break
+
+                        usage = getattr(response, "usage_metadata", None)
+                        if usage:
+                            await emit("usage", {
+                                "input_tokens": usage.prompt_token_count or 0,
+                                "output_tokens": (usage.candidates_token_count or 0)
+                                + (usage.thoughts_token_count or 0)
+                            })
 
                         candidate = (
                             response.candidates[0]
@@ -1654,6 +1633,10 @@ async def run_genie_turn(
                                 None
                             )
                         ]
+
+                        # Text before a tool call is not the answer.
+                        if function_calls and streamed:
+                            await emit("delta_reset", {})
 
                         if not function_calls:
 

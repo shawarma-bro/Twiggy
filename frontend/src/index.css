@@ -1,8 +1,15 @@
+@import url("https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Figtree:wght@400;500;600&display=swap");
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-
-:root { font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #20251f; background: #f7f8f5; }
-* { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; }
-button, input { font: inherit; }
+:root { --ink:#241b24; --brinjal:#43213f; --turmeric:#f2b21b; --leaf:#2f6b3c; --chilli:#b4321f; --rice:#fbfbf8; --line:#e7e3e6; }
+body { margin:0; min-width:320px; background:var(--rice); color:var(--ink); font-family:Figtree,system-ui,sans-serif; }
+h1,h2,h3 { font-family:"Bricolage Grotesque",Figtree,sans-serif; letter-spacing:-.02em; }
+:focus-visible { outline:3px solid var(--turmeric); outline-offset:2px; }
+@layer components {
+  .btn { @apply rounded-full bg-[var(--brinjal)] px-5 py-2.5 text-sm font-semibold text-white transition hover:brightness-125 disabled:opacity-40; }
+  .ghost { @apply rounded-full border border-[var(--line)] bg-white px-4 py-2 text-sm font-medium transition hover:border-[var(--brinjal)] disabled:opacity-40; }
+  .field { @apply w-full rounded-xl border border-[var(--line)] bg-white px-3.5 py-2.5 text-sm; }
+  .card { @apply rounded-2xl border border-[var(--line)] bg-white p-5; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation:none!important; transition:none!important; } }

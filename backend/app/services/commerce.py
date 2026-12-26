@@ -750,11 +750,12 @@ def order_json(db, u, o):
 
 
 def place_order(db, u, cid):
+    # Row lock: two concurrent requests cannot both use one confirmation.
     conf = db.query(Confirmation).filter(
         Confirmation.confirmation_id == cid,
         Confirmation.user_id == u.id,
         Confirmation.status == "pending"
-    ).first()
+    ).with_for_update().first()
 
     if not conf:
         raise HTTPException(
@@ -912,6 +913,17 @@ def refresh_status(db, o):
         o.status = target
         db.commit()
         db.refresh(o)
+
+
+def list_orders(db, u, limit=50):
+    orders = db.query(Order).filter(
+        Order.user_id == u.id
+    ).order_by(Order.id.desc()).limit(limit).all()
+
+    for o in orders:
+        refresh_status(db, o)
+
+    return [order_json(db, u, o) for o in orders]
 
 
 def track_order(db, u, order_id):

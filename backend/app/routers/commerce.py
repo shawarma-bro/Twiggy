@@ -55,6 +55,11 @@ def place(payload: PlaceOrderRequest, db: Session = Depends(get_db),
           user: User = Depends(get_current_user)):
     return commerce.place_order(db,user,payload.confirmation_id)
 
+@router.get("/orders")
+def history(limit: int = Query(default=50, ge=1, le=100),
+            db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return {"orders": commerce.list_orders(db,user,limit)}
+
 @router.get("/orders/{order_id}")
 def track(order_id: int, db: Session = Depends(get_db),
           user: User = Depends(get_current_user)):

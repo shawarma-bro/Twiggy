@@ -1,3 +1,4 @@
+import os
 from contextvars import ContextVar
 from typing import Optional
 
@@ -19,6 +20,9 @@ from app.services.commerce import (
     place_order as commerce_place_order,
     track_order as commerce_track_order,
     cancel_order as commerce_cancel_order,
+    update_cart_item as commerce_update_cart_item,
+    remove_cart_item as commerce_remove_cart_item,
+    clear_cart as commerce_clear_cart,
 )
 
 
@@ -28,6 +32,12 @@ current_user_id = ContextVar("current_user_id", default=None)
 
 # Create MCP server.
 mcp = FastMCP("Twiggy Genie", stateless_http=True)
+
+# Public hostnames allowed to reach /mcp, e.g. "api.example.com".
+# Localhost stays allowed; DNS rebinding protection stays on.
+mcp.settings.transport_security.allowed_hosts.extend(
+    h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()
+)
 
 
 # Authenticate incoming HTTP requests.
@@ -244,6 +254,39 @@ def cancel_order(order_id: int) -> dict:
         lambda db, user: commerce_cancel_order(
             db, user, order_id
         )
+    )
+
+
+@mcp.tool()
+def update_cart_item(item_id: int, quantity: int) -> dict:
+
+    """Set the quantity of a cart line. item_id is the cart item 'id' from view_cart, not dish_id."""
+
+    if quantity < 1 or quantity > 50:
+        raise ValueError("Quantity must be between 1 and 50.")
+
+    return execute_for_user(
+        lambda db, user: commerce_update_cart_item(db, user, item_id, quantity)
+    )
+
+
+@mcp.tool()
+def remove_cart_item(item_id: int) -> dict:
+
+    """Remove a cart line. item_id is the cart item 'id' from view_cart, not dish_id."""
+
+    return execute_for_user(
+        lambda db, user: commerce_remove_cart_item(db, user, item_id)
+    )
+
+
+@mcp.tool()
+def clear_cart() -> dict:
+
+    """Remove every item from the user's cart. Only when explicitly asked."""
+
+    return execute_for_user(
+        lambda db, user: commerce_clear_cart(db, user)
     )
 
 
